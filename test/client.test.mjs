@@ -64,7 +64,7 @@ async function clientFixture(t, services = {}, browser = {}) {
       if (!(index in values)) values[index] = typeof initial === 'function' ? initial() : initial;
       return [values[index], (value) => { stateWrites.push(index); values[index] = typeof value === 'function' ? value(values[index]) : value; }];
     },
-    // Effects are collected, not run; a test runs them to simulate mounting.
+    // Passive effects are collected for tests to run when simulating mounting.
     useEffect: (effect, deps) => { effects.push(Object.assign(() => effect(), { deps })); }, Fragment: Symbol('fragment'),
   };
   t.after(() => { delete globalThis.window; });
@@ -7581,14 +7581,14 @@ test('the toolbar language menu follows DSH, remembers overrides, and closes aft
   assert.equal(text(first.tabs()[2]), '赛题');
   first.option(2).props.onClick();
   assert.equal(first.trigger().props['aria-expanded'], false);
-  assert.deepEqual(first.tabs().map(text), ['Home', 'Controller', 'Challenges', 'Submissions']);
+  assert.deepEqual(first.tabs().map(text), ['Home', 'Controller', 'Challenges', 'Submissions', 'Author']);
   assert.equal(first.tabs()[2].props['aria-selected'], true);
   const reopened = await panel();
   assert.equal(reopened.option(2).props['aria-checked'], true);
   assert.match(text(reopened.option(0)), /中文/);
   assert.equal(text(reopened.tabs()[2]), 'Challenges');
   reopened.option(0).props.onClick();
-  assert.deepEqual(reopened.tabs().map(text), ['首页', '主控', '赛题', '提交']);
+  assert.deepEqual(reopened.tabs().map(text), ['首页', '主控', '赛题', '提交', '出题']);
   changeHost('en-US');
   assert.equal(text(reopened.tabs()[2]), 'Challenges');
   assert.equal((await panel()).option(0).props['aria-checked'], true);
@@ -8155,8 +8155,8 @@ test('Instrument navigation exposes only the implemented primary tabs', async (t
     useSessions: (select) => select({ ids: [], byId: {} }), renderSlot: () => null,
   });
   const nav = find(tree, (node) => node.props?.role === 'tablist');
-  assert.deepEqual(findAll(nav, (node) => node.props?.role === 'tab').map(text), ['首页', '主控', '赛题', '提交']);
-  assert.doesNotMatch(text(nav), /出题|赛事/);
+  assert.deepEqual(findAll(nav, (node) => node.props?.role === 'tab').map(text), ['首页', '主控', '赛题', '提交', '出题']);
+  assert.doesNotMatch(text(nav), /赛事/);
 });
 
 test('controller groups use platform and challenge ids while retaining every child and result', async (t) => {
@@ -10032,4 +10032,318 @@ test('[settings-diagnostics] records a visible failure from the task detail subm
   assert.equal(entries.length, 1);
   assert.equal(entries[0].source, 'submission');
   assert.equal(entries[0].detail[1], 'Upload failed · bundle.zip');
+});
+
+test('[authoring-local] renders the selected draft, CLI findings and trusted preview', async (t) => {
+  const expected = { workspaceId: 'work', taskDir: '/workspace/task' };
+  const facts = { status: 'ready', source: expected.taskDir, snapshotAt: '2026-11-29T01:00:00Z',
+    preflight: { summary: { errors: 0, warnings: 1 }, metadata: { title: 'Fixture task', profile: 'standard' },
+      findings: [{ severity: 'warning', code: 'INSTRUCTION', path: 'instruction.md', message: 'A missing constraint.', fix: 'Describe the limit.' }] },
+    archive: { sizeBytes: 3132, sha256: 'a'.repeat(64), counts: { agent: 2, runtime: 1, hidden: 2, unknown: 0 } } };
+  const inputs = [];
+  const f = await clientFixture(t, { uiWorkspace: { pickDirectory: async () => expected.taskDir }, connection: { rpc: {
+    call: async (_base, action, { args: { input } }) => {
+      assert.equal(action, 'playgroundQueries/authoring');
+      inputs.push(input);
+      return { ok: true, value: facts };
+    },
+  } } });
+  const main = f.registrations.get('main');
+  const props = { ...main.definition.inject(), useControllerTarget: (select) => select(null),
+    useSessions: (select) => select({ ids: [], byId: {} }),
+    useWorkspaces: (select) => select({ phase: 'ready', items: [{ workspaceId: 'work', title: 'Workspace' }] }),
+    renderSlot: () => null };
+  const top = () => f.render(main.Component, props);
+  f.find(top(), (node) => node.props?.role === 'tab' && text(node) === '出题').props.onClick();
+  const view = () => f.find(top(), (node) => node.type?.name === 'AuthoringPanel');
+  const render = () => f.render(view().type, view().props);
+  buttonLabeled(f, render(), '新建出题任务').props.onClick();
+  await buttonLabeled(f, render(), '选择题目目录').props.onClick();
+  await buttonLabeled(f, render(), '开始预检').props.onClick();
+  assert.deepEqual(inputs.map(({ draftId, ...input }) => input), [{ action: 'prepare', ...expected }]);
+  const panel = render();
+  const content = [text(panel), ...['Preflight', 'Preview'].map((name) => {
+    const part = f.find(panel, (node) => node.type?.name === name);
+    return text(f.render(part.type, part.props));
+  })].join(' ');
+  for (const label of ['本地预检和打包预览不会写入平台', '元数据', '文件预检', '打包预览',
+    '警告', 'instruction.md', 'Describe the limit.', 'aaaaaaaaaaaa', '重新打包', 'Fixture task']) {
+    assert.ok(content.includes(label), `missing ${label}`);
+  }
+});
+
+test('[authoring-local] ignores stale results after restart, workspace switch or page exit', async (t) => {
+  const f = await clientFixture(t);
+  const main = f.registrations.get('main');
+  const props = { ...main.definition.inject(), useControllerTarget: (select) => select(null),
+    useSessions: (select) => select({ ids: [], byId: {} }),
+    useWorkspaces: (select) => select({ phase: 'ready', items: [{ workspaceId: 'work' }, { workspaceId: 'other' }] }),
+    renderSlot: () => null };
+  const top = () => f.render(main.Component, props);
+  f.find(top(), (node) => node.props?.role === 'tab' && text(node) === '出题').props.onClick();
+  f.find(top(), (node) => node.type === 'select' && node.props['aria-label'] === '工作区').props.onChange({ target: { value: 'work' } });
+  const view = () => f.find(top(), (node) => node.type?.name === 'AuthoringPanel');
+  const { type, props: panel } = view();
+  const requests = [];
+  const render = () => f.render(type, { ...panel, pickAuthorDirectory: async () => '/workspace/task',
+    authoring: (_input, signal) => {
+      const request = { signal, ...Promise.withResolvers() };
+      requests.push(request);
+      return request.promise;
+    } });
+  buttonLabeled(f, render(), '新建出题任务').props.onClick();
+  await buttonLabeled(f, render(), '选择题目目录').props.onClick();
+  const first = buttonLabeled(f, render(), '开始预检').props.onClick();
+  const preflight = f.find(render(), (node) => node.type?.name === 'Preflight');
+  const second = buttonLabeled(f, f.render(preflight.type, preflight.props), '重新预检').props.onClick();
+  assert.ok(requests[0].signal.aborted);
+  const failed = (title) => ({ status: 'preflight_failed',
+    preflight: { summary: { errors: 1, warnings: 0 }, findings: [], metadata: { title } } });
+  requests[1].resolve(failed('Current draft')); await second;
+  requests[0].resolve(failed('Stale draft')); await first;
+  assert.match(text(render()), /Current draft/);
+  assert.doesNotMatch(text(render()), /Stale draft/);
+  const preflightAfter = f.find(render(), (node) => node.type?.name === 'Preflight');
+  const last = buttonLabeled(f, f.render(preflightAfter.type, preflightAfter.props), '重新预检').props.onClick();
+  const oldKey = view().props.key;
+  f.find(top(), (node) => node.type === 'select' && node.props['aria-label'] === '工作区').props.onChange({ target: { value: 'other' } });
+  assert.notEqual(view().props.key, oldKey);
+  f.unmount(type);
+  assert.ok(requests[2].signal.aborted);
+  requests[2].resolve(failed('Exited draft')); await last;
+  assert.doesNotMatch(text(render()), /Exited draft/);
+});
+
+
+async function authoringReviewFixture(t, { authoring, pickAuthorDirectory }) {
+  const f = await clientFixture(t);
+  const main = f.registrations.get('main');
+  const props = { ...main.definition.inject(), useControllerTarget: (select) => select(null),
+    useSessions: (select) => select({ ids: [], byId: {} }),
+    useWorkspaces: (select) => select({ phase: 'ready', items: [{ workspaceId: 'work' }] }),
+    renderSlot: () => null };
+  const top = () => f.render(main.Component, props);
+  const tab = (label) => f.find(top(), (node) => node.props?.role === 'tab' && text(node) === label).props.onClick();
+  const view = () => {
+    const element = f.find(top(), (node) => node.type?.name === 'AuthoringPanel');
+    return { ...element, props: { ...element.props, authoring, pickAuthorDirectory } };
+  };
+  tab('出题');
+  const render = () => f.render(view().type, view().props);
+  const click = (label) => buttonLabeled(f, render(), label).props.onClick();
+  const report = () => {
+    const { type, props } = f.find(render(), (node) => node.type?.name === 'Preflight');
+    return f.render(type, props);
+  };
+  click('新建出题任务');
+  await click('选择题目目录');
+  return { f, render, click, report, setAuthUser(user) {
+    const auth = f.find(top(), (node) => node.type?.name === 'AuthStatusPanel' && node.props.onStatusChange);
+    auth.props.onStatusChange('authenticated', user);
+  }, async revisit() {
+    const previous = view();
+    tab('首页');
+    assert.equal(f.find(top(), (node) => node.type === previous.type), undefined);
+    f.unmount(previous.type);
+    tab('出题');
+    await f.mount(view());
+  } };
+}
+
+const authoringReviewFailure = { status: 'preflight_failed', preflight: {
+  summary: { errors: 1, warnings: 0 }, metadata: {},
+  findings: [{ severity: 'error', code: 'MISSING', path: 'instruction.md', message: 'Missing instruction.', fix: 'Add a task instruction.' }],
+} };
+
+test('[review-142] restores completed findings after leaving Author and clears them on a new run or directory', async (t) => {
+  const paths = ['/workspace/task', '/workspace/other'];
+  const requests = [];
+  const { f, click, report, revisit } = await authoringReviewFixture(t, {
+    pickAuthorDirectory: async () => paths.shift(),
+    authoring: (input) => {
+      const request = Promise.withResolvers();
+      requests.push({ ...request, input });
+      return request.promise;
+    },
+  });
+  const first = click('开始预检');
+  requests[0].resolve(authoringReviewFailure);
+  await first;
+  await revisit();
+  assert.equal(requests.length, 1);
+  assert.match(text(report()), /instruction\.md/);
+  assert.match(text(report()), /Add a task instruction/);
+  const second = buttonLabeled(f, report(), '重新预检').props.onClick();
+  assert.doesNotMatch(text(report()), /instruction\.md/);
+  requests[1].resolve(authoringReviewFailure);
+  await second;
+  await click('更换题目目录');
+  assert.doesNotMatch(text(report()), /instruction\.md/);
+  await revisit();
+  assert.doesNotMatch(text(report()), /instruction\.md/);
+});
+
+test('[review-142] keeps preflight running on picker cancel or same directory and aborts on a changed directory', async (t) => {
+  const firstPicker = Promise.withResolvers();
+  const picks = ['/workspace/task', firstPicker.promise, '/workspace/task', '/workspace/other'];
+  const request = Promise.withResolvers();
+  let signal;
+  const { click, report, render } = await authoringReviewFixture(t, {
+    pickAuthorDirectory: async () => picks.shift(),
+    authoring: (_input, current) => {
+      signal = current;
+      return request.promise;
+    },
+  });
+  const pending = click('开始预检');
+  const picking = click('更换题目目录');
+  assert.equal(signal.aborted, false);
+  firstPicker.resolve(null);
+  await picking;
+  assert.equal(signal.aborted, false);
+  await click('更换题目目录');
+  assert.equal(signal.aborted, false);
+  assert.match(text(report()), /正在创建快照并预检/);
+  await click('更换题目目录');
+  assert.equal(signal.aborted, true);
+  request.resolve(authoringReviewFailure);
+  await pending;
+  assert.match(text(render()), /workspace\/other/);
+  assert.doesNotMatch(text(report()), /instruction\.md/);
+});
+
+test('[review-142b] displays a preflight response error for malformed authoring metadata', async (t) => {
+  let value;
+  const { click, render } = await authoringReviewFixture(t, {
+    pickAuthorDirectory: async () => '/workspace/task',
+    authoring: async () => value,
+  });
+  for (const metadata of [{ title: {} }, { profile: 42 }, { workflowSteps: {} }, { outputs: {} }]) {
+    value = { status: 'ready', preflight: { ...authoringReviewFailure.preflight, metadata } };
+    await click('开始预检');
+    const panel = render();
+    assert.match(text(panel), /预检响应格式无效/);
+  }
+  value = { status: 'unavailable', error: 'cli_response' };
+  await click('开始预检');
+  assert.match(text(render()), /预检响应格式无效/);
+});
+
+test('[authoring-upload] confirmation disables insecure endpoints and renders the successful receipt', async (t) => {
+  const inputs = [];
+  const sha256 = 'a'.repeat(64);
+  const taskDir = '/workspace/task';
+  const details = { accountName: 'Fixture author', sizeBytes: 500, timeout: 20 * 60 * 1000,
+    visibility: 'private', sha256, idempotencyKey: 'task-package:fixture-idempotency-key' };
+  let secure = false;
+  const expected = { status: 'ready', source: taskDir, snapshotAt: '2026-11-29T01:00:00Z',
+    preflight: { summary: { errors: 0, warnings: 0 }, metadata: {}, findings: [] },
+    archive: { sizeBytes: details.sizeBytes, sha256, counts: { agent: 2, runtime: 1, hidden: 2 } } };
+  const { f, click, render } = await authoringReviewFixture(t, {
+    pickAuthorDirectory: async () => taskDir,
+    authoring: async (input) => {
+      inputs.push(input.action);
+      if (input.action === 'prepare') return expected;
+      if (input.action === 'uploadStatus') return { operations: [] };
+      const endpoint = (secure ? 'https:' : 'http:') + '//worker.invalid/api/task-packages';
+      if (input.action === 'plan') return { status: 'confirm_upload', confirmationId: 'new-confirmation', canUpload: secure, ...details, endpoint };
+      if (input.action === 'confirm') return { status: 'received', id: 'upload-fixture', ...details, endpoint,
+        startedAt: '2026-11-29T01:00:00Z', receipt: { challengeId: '42', challengeUrl: 'https://site.invalid/challenge/42' } };
+      return { status: 'cancelled' };
+    },
+  });
+  await click('开始预检');
+  const upload = f.find(render(), (node) => node.type?.name === 'UploadPanel');
+  const right = (accountVerified) => f.render(upload.type, { ...upload.props, accountVerified });
+  assert.match(text(right(false)), /核实 Playground 账号/);
+  assert.equal(f.find(right(false), (node) => node.type === 'section' && node.props['aria-label'] === '上传到平台'), undefined);
+  await buttonLabeled(f, right(true), '核对上传信息').props.onClick();
+  assert.ok(buttonLabeled(f, right(true), '确认上传').props.disabled);
+  assert.match(text(right(true)), /完整题包含隐藏评测材料/);
+  assert.doesNotMatch(inputs.join(' '), /confirm/);
+  buttonLabeled(f, right(true), '取消').props.onClick();
+  secure = true;
+  await buttonLabeled(f, right(true), '核对上传信息').props.onClick();
+  const submit = buttonLabeled(f, right(true), '确认上传');
+  assert.equal(submit.props.disabled, false);
+  await submit.props.onClick();
+  const receipt = f.find(right(true), (node) => node.type?.name === 'Receipt');
+  const displayed = f.render(receipt.type, receipt.props);
+  assert.match(text(displayed), /题包已接收/);
+  assert.match(text(displayed), /赛题编号 42/);
+  assert.equal(f.find(displayed, (node) => node.type === 'a').props.href, 'https://site.invalid/challenge/42');
+  assert.equal(inputs.filter((action) => action === 'confirm').length, 1);
+});
+
+
+test('[upload-review] a delayed first confirmation cannot replace a second window’s receipt', async (t) => {
+  const firstConfirmation = Promise.withResolvers();
+  const taskDir = '/workspace/task';
+  const archive = { sizeBytes: 500, sha256: 'a'.repeat(64), counts: { agent: 2, runtime: 1, hidden: 2 } };
+  const ready = { status: 'ready', source: taskDir, snapshotAt: '2026-11-29T01:00:00Z', archive,
+    preflight: { summary: { errors: 0, warnings: 0 }, metadata: {}, findings: [] } };
+  const details = { ...archive, accountName: 'Fixture author', timeout: 20 * 60 * 1000, visibility: 'private',
+    endpoint: 'https://worker.invalid/api/task-packages', idempotencyKey: 'task-package:fixture-idempotency-key' };
+  const unknown = { ...details, id: 'shared-operation', attempt: 1, status: 'unknown', startedAt: '2026-11-29T01:01:00Z' };
+  const received = { ...unknown, attempt: 2, status: 'received', startedAt: '2026-11-29T01:02:00Z',
+    receipt: { challengeId: '42', challengeUrl: 'https://site.invalid/challenge/42' } };
+  let latest = unknown;
+  let firstList = [{ ...unknown, status: 'uploading' }];
+  async function workbench(onConfirm, list) {
+    const { f, click, render, setAuthUser } = await authoringReviewFixture(t, {
+      pickAuthorDirectory: async () => taskDir,
+      authoring: async (input) => {
+        if (input.action === 'prepare') return ready;
+        if (input.action === 'uploadStatus') return { operations: list() };
+        if (input.action === 'plan') return { ...details, status: 'confirm_upload', confirmationId: 'confirmation', canUpload: true };
+        if (input.action === 'confirm') return onConfirm();
+        return { status: 'cancelled' };
+      },
+    });
+    setAuthUser({ id: 17 });
+    await click('开始预检');
+    const panel = f.find(render(), (node) => node.type?.name === 'UploadPanel');
+    await f.mount(panel);
+    const view = () => f.render(panel.type, panel.props);
+    return {
+      click(label) {
+        const tree = view();
+        const receipt = f.find(tree, (node) => node.type?.name === 'Receipt');
+        const button = buttonLabeled(f, tree, label) ?? buttonLabeled(f, f.render(receipt.type, receipt.props), label);
+        return button.props.onClick();
+      },
+      operation: () => f.find(view(), (node) => node.type?.name === 'Receipt')?.props.operation,
+    };
+  }
+
+  const first = await workbench(() => firstConfirmation.promise, () => firstList);
+  await first.click('核对上传信息');
+  const late = first.click('确认上传');
+  const second = await workbench(() => { latest = received; return latest; }, () => [latest]);
+  await second.click('再次尝试');
+  await second.click('确认上传');
+  firstList = [latest];
+  // The first window refreshes while its confirmation RPC is still pending.
+  await first.click('刷新');
+  assert.equal(first.operation().status, 'received');
+  firstConfirmation.resolve(unknown);
+  await late;
+  assert.equal(first.operation().status, 'received');
+  firstList = [{ ...unknown, status: 'uploading' }];
+  await first.click('刷新');
+  assert.equal(first.operation().status, 'received');
+});
+
+test('[upload-review] the Author page accepts email-only accounts and explains name-only accounts', async (t) => {
+  const { f, render, setAuthUser } = await authoringReviewFixture(t, {
+    pickAuthorDirectory: async () => '/workspace/task',
+    authoring: async () => ({}),
+  });
+  const panel = () => f.find(render(), (node) => node.type?.name === 'UploadPanel');
+  setAuthUser({ email: 'Fixture@Example.invalid' });
+  assert.equal(panel().props.accountVerified, true);
+  setAuthUser({ name: 'Fixture author' });
+  const { type, props } = panel();
+  assert.equal(props.accountVerified, false);
+  assert.match(text(f.render(type, props)), /用户编号或邮箱/);
 });
