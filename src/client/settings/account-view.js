@@ -103,11 +103,52 @@ export function accountCheckDetail({ refusedText, failedCheck, current }) {
     : current.error);
 }
 
+function controllerCodexAccess({ codexAccess }) {
+  const { state, busy, read, save } = codexAccess;
+  const { enabled, editable, reason, saved } = state;
+  const label = msg('允许主控读取外部 Codex 对话内容', 'Allow the controller to read external Codex chat content');
+  const status = enabled === true ? msg('已开启', 'Enabled')
+    : enabled === false ? msg('已关闭（默认）', 'Disabled (default)')
+      : reason ? msg('状态暂不可用', 'Status unavailable') : msg('正在读取…', 'Reading status…');
+  const detail = {
+    editor_unavailable: msg('当前 DSH 无法从工作台编辑插件配置。', 'This DSH host cannot edit plugin configuration from the workbench.'),
+    entry_unavailable: msg('无法唯一确定当前插件的配置条目。', 'The current plugin configuration entry could not be identified uniquely.'),
+    user_action_required: msg('DSH 无法核实工作台的操作权限。', 'DSH could not verify permission to save from the workbench.'),
+    save_failed: msg('无法保存此设置。', 'Could not save this setting.'),
+    save_unconfirmed: msg('暂时无法确认保存结果，请刷新状态。', 'Could not confirm the save. Refresh the status.'),
+    refresh_after_save: msg('已保存，正在使用的值暂未确认。请刷新状态，或重新加载插件。', 'Saved. Refresh the status or reload the plugin to confirm the active value.'),
+    read_failed: msg('无法从 DSH 读取当前设置。', 'Could not read the active setting from DSH.'),
+  }[reason];
+  const fallback = enabled === true
+    ? msg('要关闭，请在当前生效的插件配置中把 allowControllerCodexChats 设为 false 后重新加载插件。',
+      'To disable access, set allowControllerCodexChats to false in the active plugin configuration and reload the plugin.')
+    : msg('要开启，请在当前生效的插件配置中把 allowControllerCodexChats 设为 true 后重新加载插件。',
+      'To enable access, set allowControllerCodexChats to true in the active plugin configuration and reload the plugin.');
+  const canRefresh = ['save_unconfirmed', 'refresh_after_save'].includes(reason) || (editable === undefined && !!reason);
+  return h('div', { className: 'pg-settings-preference' },
+    h('div', null,
+      h('span', null, label),
+      h('small', null, msg('开启后，主控可以列出、总结并准备回复本机的外部 Codex 对话。关闭时仍可在右栏手动查看。',
+        'When enabled, the controller can list, summarize, and reply to local external Codex chats. You can still view them manually in the right sidebar when access is disabled.')),
+      h('small', { 'aria-live': 'polite' }, busy ? msg('正在保存并重新读取状态…', 'Saving and checking the active setting…')
+        : saved ? msg('已保存并生效。', 'Saved and active.')
+          : detail ? (editable === false ? detail + ' ' + fallback : detail)
+            : editable ? msg('保存时 DSH 会重新加载插件，工作台可能短暂重连。', 'DSH reloads the plugin when saving. The workbench may briefly reconnect.')
+              : null)),
+    h('strong', { 'aria-live': 'polite' }, status),
+    editable ? button(enabled ? msg('关闭', 'Disable') : msg('开启', 'Enable'), {
+      role: 'switch', 'aria-label': label, 'aria-checked': enabled, disabled: busy, onClick: () => save(!enabled),
+    }) : null,
+    canRefresh
+      ? button(msg('刷新权限状态', 'Refresh access status'), { onClick: read }) : null);
+}
+
 export function renderSettingsAuth(props) {
   const { loading, current, user, checkDetail, note, overridden, switchNote, fromConfig,
     configNote, tokenError, otherLogin, lastUser, agent, operator, operatorState } = props;
   return h('section', { className: 'pg-settings-auth', 'aria-label': msg('Playground 登录状态', 'Playground sign-in status') },
     accountCard(props),
+    controllerCodexAccess(props),
     checkDetail ? h('p', { className: 'pg-error', role: 'alert' }, checkDetail) : null,
     lastUser && !current.authenticated && !loading ? h('p', { className: 'pg-note' },
       msg(`上次核实的账号为 ${lastUser.name || lastUser.email || lastUser.id}。`, `Last verified account: ${lastUser.name || lastUser.email || lastUser.id}.`)) : null,
